@@ -19,6 +19,12 @@ const LANGUAGES = [
 ];
 
 const PAGE_SIZES = [10, 25, 50, 75, 100];
+type NameMode = "fallback" | "all" | "numbered";
+const NAME_MODES: { value: NameMode; label: string }[] = [
+  { value: "fallback", label: "Keep real names + Default for unnamed" },
+  { value: "all", label: "Use default name for all rows" },
+  { value: "numbered", label: "Numbered default name (1, 2, 3…)" },
+];
 
 const isPdfFile = (f: File) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf");
 const isSupportedFile = (f: File) => f.type.startsWith("image/") || isPdfFile(f);
@@ -26,6 +32,8 @@ const isSupportedFile = (f: File) => f.type.startsWith("image/") || isPdfFile(f)
 export default function Extractor() {
   const [files, setFiles] = useState<File[]>([]);
   const [rows, setRows] = useState<Contact[]>([]);
+  const [defaultName, setDefaultName] = useState("STUDENT");
+  const [nameMode, setNameMode] = useState<NameMode>("fallback");
   const [pageSize, setPageSize] = useState(10);
   const [currentPage, setCurrentPage] = useState(1);
   const [language, setLanguage] = useState("eng");
@@ -396,7 +404,23 @@ export default function Extractor() {
     }
   }
 
+  const effectiveDefaultName = defaultName.trim() || "STUDENT";
+  function resolveName(rawName: string, rowIndex: number): string {
+    if (nameMode === "all") return effectiveDefaultName;
+    if (nameMode === "numbered") return `${effectiveDefaultName} ${rowIndex + 1}`;
+    const trimmed = rawName.trim();
+    return !trimmed || trimmed === "STUDENT" ? effectiveDefaultName : rawName;
+  }
+
   function updateRow(id: string, key: "name"|"phone", value: string) {
+    if (key === "name" && nameMode !== "fallback") {
+      setRows(old => old.map((r, idx) => r.id === id
+        ? { ...r, name: value, needsReview: true, notes: [...r.notes.filter(n => n !== "Manually edited"), "Manually edited"] }
+        : { ...r, name: resolveName(r.name, idx) }
+      ));
+      setNameMode("fallback");
+      return;
+    }
     setRows(old => old.map(r => r.id === id ? {
       ...r, [key]: value, needsReview: true,
       notes: [...r.notes.filter(n => n !== "Manually edited"), "Manually edited"]
@@ -426,7 +450,7 @@ export default function Extractor() {
   }
   async function exportXlsx() {
     if (!rows.length) return alert("Extract or add contacts first.");
-    const response = await fetch("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rows: rows.map(r => ({ name: r.name.trim() || "STUDENT", phone: r.phone })) }) });
+    const response = await fetch("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ defaultName: effectiveDefaultName, rows: rows.map((r, idx) => ({ name: resolveName(r.name, idx), phone: r.phone })) }) });
     if (!response.ok) return alert("Excel export failed.");
     const blob = await response.blob(); const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = "WhatsApp_Contacts.xlsx"; a.click(); URL.revokeObjectURL(url);
@@ -434,7 +458,7 @@ export default function Extractor() {
   function exportCsv() {
     if (!rows.length) return alert("Extract or add contacts first.");
     const quote = (s: string) => `"${s.replace(/"/g, '""')}"`;
-    const lines = [["Full Name","Mobile Number"], ...rows.map(r => [r.name.trim() || "STUDENT", r.phone])]
+    const lines = [["Full Name","Mobile Number"], ...rows.map((r, idx) => [resolveName(r.name, idx), r.phone])]
       .map(r => r.map(quote).join(",")).join("\r\n");
     const url = URL.createObjectURL(new Blob(["\uFEFF", lines], { type: "text/csv;charset=utf-8" }));
     const a = document.createElement("a"); a.href = url; a.download = "WhatsApp_Contacts.csv"; a.click(); URL.revokeObjectURL(url);
@@ -454,7 +478,7 @@ export default function Extractor() {
     const unicodeTexts = new Map<number, string>();
     const hasNonLatin1 = (s: string) => /[^\u0020-\u00FF]/.test(s);
     const body = rows.map((r, idx) => {
-      const name = r.name.trim() || "STUDENT";
+      const name = resolveName(r.name, idx);
       if (hasNonLatin1(name)) unicodeTexts.set(idx, name);
       return [String(idx + 1), name, r.phone];
     });
@@ -651,8 +675,30 @@ export default function Extractor() {
             <span className="clay-pill flex h-7 w-7 shrink-0 items-center justify-center bg-amber-100 text-xs font-extrabold text-amber-800">3</span>
             <div>
               <h2 className="text-base font-bold text-slate-900">Export contacts</h2>
-              <p className="text-xs text-slate-500">Empty names export as STUDENT</p>
+              <p className="text-xs text-slate-500">Default name: {effectiveDefaultName}</p>
             </div>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+            <label className="text-xs font-semibold text-slate-700">Default name
+              <input
+                type="text"
+                value={defaultName}
+                onChange={e => setDefaultName(e.target.value)}
+                placeholder="e.g. STUDENT or KJ Patil"
+                className="clay-input mt-1 block w-full px-2.5 py-1.5 text-xs font-normal"
+                aria-label="Default name"
+              />
+            </label>
+            <label className="text-xs font-semibold text-slate-700">Name rule
+              <select
+                value={nameMode}
+                onChange={e => setNameMode(e.target.value as NameMode)}
+                className="clay-input mt-1 block w-full px-2.5 py-1.5 text-xs font-normal"
+                aria-label="Name rule"
+              >
+                {NAME_MODES.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </label>
           </div>
           <div className="mt-3 grid grid-cols-3 gap-2">
             <button disabled={!rows.length} onClick={exportXlsx} className="clay-btn clay-btn-primary px-2 py-2 text-xs font-bold disabled:opacity-50">Excel (.xlsx)</button>
@@ -704,7 +750,7 @@ export default function Extractor() {
                 return (
                   <tr key={r.id} className={`border-b border-slate-200/60 align-middle transition ${r.needsReview || dup ? "bg-amber-50/75" : "bg-white/75"}`}>
                     <td className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">{startIdx + i + 1}</td>
-                    <td className="p-1.5"><input value={r.name} onChange={e => updateRow(r.id, "name", e.target.value)} className="clay-input w-full px-2.5 py-1.5 text-xs" aria-label="Full Name" /></td>
+                    <td className="p-1.5"><input value={resolveName(r.name, startIdx + i)} onChange={e => updateRow(r.id, "name", e.target.value)} className="clay-input w-full px-2.5 py-1.5 text-xs" aria-label="Full Name" /></td>
                     <td className="p-1.5"><input value={r.phone} onChange={e => updateRow(r.id, "phone", e.target.value)} className="clay-input w-full px-2.5 py-1.5 font-mono text-xs" aria-label="Mobile Number" />{dup && <span className="mt-0.5 inline-block text-[10px] font-semibold text-rose-700">Duplicate</span>}</td>
                     <td className="p-1.5 whitespace-nowrap"><span className={`clay-pill inline-block px-2.5 py-0.5 text-[11px] font-semibold ${r.confidence >= 85 ? "bg-emerald-100 text-emerald-800" : r.confidence >= 65 ? "bg-amber-100 text-amber-800" : "bg-rose-100 text-rose-800"}`}>{r.confidence}%</span></td>
                     <td className="max-w-[200px] p-1.5 text-[11px] text-slate-600"><div className="truncate font-medium text-slate-700" title={r.sourceFile}>{r.sourceFile}</div><div className="truncate" title={r.notes.join(" · ")}>{r.notes.join(" · ")}</div></td>
