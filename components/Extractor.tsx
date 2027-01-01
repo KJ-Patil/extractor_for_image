@@ -25,21 +25,58 @@ export default function Extractor() {
   const [percent, setPercent] = useState(0);
   const [paddleStatus, setPaddleStatus] = useState<"unknown"|"online"|"offline">("unknown");
   const [geminiKey, setGeminiKey] = useState("");
-  const [geminiServerConfigured, setGeminiServerConfigured] = useState(false);
+  const [geminiSource, setGeminiSource] = useState<"env"|"encrypted"|"none">("none");
+  const [savingKey, setSavingKey] = useState(false);
   const [useGemini, setUseGemini] = useState(true);
   const [preview, setPreview] = useState<{ url: string; isPdf: boolean } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const saved = typeof window !== "undefined" ? localStorage.getItem("gemini_api_key") || "" : "";
-    if (saved) setGeminiKey(saved);
+    if (typeof window !== "undefined") {
+      // Remove any legacy plain-text key stored in browser localStorage.
+      localStorage.removeItem("gemini_api_key");
+    }
     fetch("/api/gemini")
       .then(r => (r.ok ? r.json() : null))
-      .then(d => { if (d?.configured) setGeminiServerConfigured(true); })
+      .then(d => {
+        if (d?.configured) setGeminiSource(d.source === "encrypted" ? "encrypted" : "env");
+      })
       .catch(() => {});
   }, []);
 
+  const geminiServerConfigured = geminiSource !== "none";
   const geminiReady = useGemini && (Boolean(geminiKey.trim()) || geminiServerConfigured);
+
+  async function saveEncryptedKey(rawKey: string): Promise<boolean> {
+    const trimmed = rawKey.trim();
+    if (!trimmed) return false;
+    setSavingKey(true);
+    try {
+      const res = await fetch("/api/gemini", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: trimmed }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setProgress(data?.error || "Could not encrypt and save API key.");
+        return false;
+      }
+      setGeminiKey("");
+      setGeminiSource("encrypted");
+      setProgress("Gemini API key encrypted (AES-256-GCM) and stored only in an HttpOnly server cookie.");
+      return true;
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function clearEncryptedKey() {
+    setGeminiKey("");
+    const res = await fetch("/api/gemini", { method: "DELETE" });
+    const data = await res.json().catch(() => null);
+    setGeminiSource(data?.source === "env" ? "env" : "none");
+  }
 
   const duplicateNumbers = useMemo(() => {
     const counts = new Map<string, number>();
@@ -155,11 +192,8 @@ export default function Extractor() {
       const prepared = await prepareForGemini(file);
       const form = new FormData();
       form.append("file", prepared);
-      const headers: Record<string, string> = {};
-      if (geminiKey.trim()) headers["x-gemini-api-key"] = geminiKey.trim();
       const response = await fetch("/api/gemini", {
         method: "POST",
-        headers,
         body: form,
         signal: AbortSignal.timeout(100000),
       });
@@ -250,6 +284,9 @@ export default function Extractor() {
     const workerBox: { current: Awaited<ReturnType<typeof createWorker>> | null } = { current: null };
     let fallbackNotes = 0;
     try {
+      if (useGemini && geminiKey.trim()) {
+        await saveEncryptedKey(geminiKey);
+      }
       const queue: QueueItem[] = [];
       for (const f of files) {
         if (isPdfFile(f)) {
@@ -494,7 +531,7 @@ export default function Extractor() {
             High-accuracy Gemini 3.5 Flash-Lite mode
           </label>
           <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${geminiReady ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-700"}`}>
-            {geminiReady ? "Ready" : "Local OCR fallback"}
+            {geminiReady ? (geminiSource === "encrypted" ? "Ready (AES-256 encrypted)" : geminiSource === "env" ? "Ready (.env server-only)" : "Unsaved key") : "Local OCR fallback"}
           </span>
         </div>
         {useGemini && (
@@ -502,25 +539,32 @@ export default function Extractor() {
             <input
               type="password"
               value={geminiKey}
-              onChange={e => {
-                const v = e.target.value;
-                setGeminiKey(v);
-                if (typeof window !== "undefined") {
-                  if (v.trim()) localStorage.setItem("gemini_api_key", v.trim());
-                  else localStorage.removeItem("gemini_api_key");
-                }
-              }}
-              placeholder={geminiServerConfigured ? "Using GEMINI_API_KEY from .env (or paste override key)" : "Paste Gemini API key or set GEMINI_API_KEY in .env"}
+              onChange={e => setGeminiKey(e.target.value)}
+              autoComplete="off"
+              placeholder={
+                geminiSource === "encrypted"
+                  ? "Encrypted key active in HttpOnly cookie (hidden from browser/DevTools)"
+                  : geminiSource === "env"
+                    ? "Using server .env key (hidden from browser/DevTools)"
+                    : "Paste Gemini API key to encrypt & store server-side"
+              }
               className="min-w-[280px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               aria-label="Gemini API key"
             />
-            {geminiKey && (
+            {geminiKey.trim() && (
               <button
                 type="button"
-                onClick={() => {
-                  setGeminiKey("");
-                  if (typeof window !== "undefined") localStorage.removeItem("gemini_api_key");
-                }}
+                disabled={savingKey}
+                onClick={() => saveEncryptedKey(geminiKey)}
+                className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {savingKey ? "Encrypting..." : "Encrypt & save"}
+              </button>
+            )}
+            {(geminiKey || geminiSource === "encrypted") && (
+              <button
+                type="button"
+                onClick={clearEncryptedKey}
                 className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
               >
                 Clear key

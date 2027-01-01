@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
   plausiblePhone,
   repairAndFormatPhone,
@@ -8,6 +11,69 @@ import {
 import type { Contact } from "@/lib/types";
 
 export const runtime = "nodejs";
+
+const COOKIE_NAME = "gemini_key_enc";
+const CIPHER_PATH = path.join(process.cwd(), ".env.cipher");
+const globalForCipher = globalThis as typeof globalThis & { __geminiCipherKey?: Buffer };
+
+function getServerCipherKey(): Buffer {
+  if (globalForCipher.__geminiCipherKey) return globalForCipher.__geminiCipherKey;
+  const envSecret = process.env.KEY_ENCRYPTION_SECRET?.trim();
+  if (envSecret) {
+    globalForCipher.__geminiCipherKey = crypto.createHash("sha256").update(envSecret).digest();
+    return globalForCipher.__geminiCipherKey;
+  }
+  try {
+    if (fs.existsSync(CIPHER_PATH)) {
+      const hex = fs.readFileSync(CIPHER_PATH, "utf8").trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        globalForCipher.__geminiCipherKey = Buffer.from(hex, "hex");
+        return globalForCipher.__geminiCipherKey;
+      }
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(CIPHER_PATH, generated.toString("hex"), { mode: 0o600 });
+    globalForCipher.__geminiCipherKey = generated;
+    return generated;
+  } catch {
+    globalForCipher.__geminiCipherKey = crypto.randomBytes(32);
+    return globalForCipher.__geminiCipherKey;
+  }
+}
+
+function encryptApiKey(plain: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getServerCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+
+function decryptApiKey(token: string): string | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const data = Buffer.from(parts[2], "base64url");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", getServerCipherKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveKeyStatus(req: NextRequest): { apiKey: string | null; source: "env" | "encrypted" | "none" } {
+  const cookieToken = req.cookies.get(COOKIE_NAME)?.value;
+  if (cookieToken) {
+    const decrypted = decryptApiKey(cookieToken);
+    if (decrypted) return { apiKey: decrypted, source: "encrypted" };
+  }
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+  if (envKey) return { apiKey: envKey, source: "env" };
+  return { apiKey: null, source: "none" };
+}
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 const GEMINI_ENDPOINT =
@@ -57,18 +123,58 @@ async function fetchGeminiWithRetry(url: string, init: RequestInit, retries = 5)
   throw new Error("Gemini retry exhausted");
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const { apiKey, source } = resolveKeyStatus(req);
   return NextResponse.json({
-    configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    configured: Boolean(apiKey),
+    source,
     model: GEMINI_MODEL,
   });
 }
 
+export async function PUT(req: NextRequest) {
+  try {
+    const body = await req.json().catch(() => null);
+    const rawKey = typeof body?.apiKey === "string" ? body.apiKey.trim() : "";
+    if (rawKey.length < 10) {
+      return NextResponse.json({ error: "Invalid Gemini API key" }, { status: 400 });
+    }
+    const encrypted = encryptApiKey(rawKey);
+    const res = NextResponse.json({ configured: true, source: "encrypted", model: GEMINI_MODEL });
+    res.cookies.set(COOKIE_NAME, encrypted, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: req.nextUrl.protocol === "https:",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
+    return res;
+  } catch {
+    return NextResponse.json({ error: "Failed to encrypt API key" }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  const envConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const res = NextResponse.json({
+    configured: envConfigured,
+    source: envConfigured ? "env" : "none",
+    model: GEMINI_MODEL,
+  });
+  res.cookies.set(COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: req.nextUrl.protocol === "https:",
+    path: "/",
+    maxAge: 0,
+  });
+  return res;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const apiKey =
-      req.headers.get("x-gemini-api-key")?.trim() ||
-      process.env.GEMINI_API_KEY?.trim();
+    const { apiKey: storedKey } = resolveKeyStatus(req);
+    const apiKey = req.headers.get("x-gemini-api-key")?.trim() || storedKey;
     if (!apiKey) {
       return NextResponse.json({ error: "Gemini API key not configured" }, { status: 400 });
     }
