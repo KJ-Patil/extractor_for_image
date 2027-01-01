@@ -5,7 +5,6 @@ import { createWorker, PSM } from "tesseract.js";
 import type { Contact, OcrLine } from "@/lib/types";
 import { parseContacts, mergeEngineResults, contactPhoneKey, dedupeContacts } from "@/lib/parser";
 
-const OCR_URL = process.env.NEXT_PUBLIC_OCR_URL || "http://127.0.0.1:8000";
 const LANGUAGES = [
   { value: "eng", label: "English" },
   { value: "eng+hin", label: "English + Hindi" },
@@ -23,7 +22,6 @@ export default function Extractor() {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
   const [percent, setPercent] = useState(0);
-  const [paddleStatus, setPaddleStatus] = useState<"unknown"|"online"|"offline">("unknown");
   const [geminiKey, setGeminiKey] = useState("");
   const [geminiSource, setGeminiSource] = useState<"env"|"encrypted"|"none">("none");
   const [savingKey, setSavingKey] = useState(false);
@@ -84,21 +82,6 @@ export default function Extractor() {
     return new Set([...counts].filter(([,n]) => n > 1).map(([k]) => k));
   }, [rows]);
   const flagged = rows.filter(r => r.needsReview).length;
-
-  async function checkPaddle() {
-    try { const r = await fetch(`${OCR_URL}/health`, { signal: AbortSignal.timeout(1800) }); setPaddleStatus(r.ok ? "online" : "offline"); }
-    catch { setPaddleStatus("offline"); }
-  }
-
-  async function paddleOcr(file: File): Promise<OcrLine[] | null> {
-    try {
-      const form = new FormData(); form.append("file", file);
-      const response = await fetch(`${OCR_URL}/ocr`, { method: "POST", body: form, signal: AbortSignal.timeout(120000) });
-      if (!response.ok) throw new Error("PaddleOCR service error");
-      const data = await response.json();
-      return (data.lines || []).map((line: any) => ({ text: String(line.text || ""), confidence: Math.round(Number(line.confidence || 0) * 100), bbox: line.bbox }));
-    } catch { setPaddleStatus("offline"); return null; }
-  }
 
   async function preprocessForTesseract(file: File): Promise<{ image: Blob; scale: number }> {
     const bmp = await createImageBitmap(file);
@@ -344,10 +327,7 @@ export default function Extractor() {
         }
 
         const activeWorker = await ensureWorker();
-        const [{ image: tessInput, scale }, paddle] = await Promise.all([
-          preprocessForTesseract(file),
-          paddleOcr(file)
-        ]);
+        const { image: tessInput, scale } = await preprocessForTesseract(file);
         const tess = await activeWorker.recognize(tessInput);
         const tLines: OcrLine[] = (tess.data.lines || []).map(line => ({
           text: line.text,
@@ -361,11 +341,8 @@ export default function Extractor() {
         }));
         const tRows = parseContacts(tLines, file.name);
         let result = tRows;
-        if (paddle?.length) {
-          const pRows = parseContacts(paddle, file.name);
-          result = mergeEngineResults(pRows, tRows);
-        } else if (tRows.length === 0 || tRows.some(r => r.confidence < 70 || r.name === "STUDENT")) {
-          // Retry with SPARSE_TEXT when PaddleOCR is offline and layout is fragmented.
+        if (tRows.length === 0 || tRows.some(r => r.confidence < 70 || r.name === "STUDENT")) {
+          // Retry with SPARSE_TEXT when layout is fragmented.
           await activeWorker.setParameters({
             tessedit_pageseg_mode: PSM.SPARSE_TEXT,
             user_defined_dpi: "300",
@@ -403,7 +380,6 @@ export default function Extractor() {
     } finally {
       if (workerBox.current) await workerBox.current.terminate();
       setBusy(false);
-      checkPaddle();
     }
   }
 
@@ -498,19 +474,14 @@ export default function Extractor() {
 
   return <main className="mx-auto max-w-6xl px-4 py-8">
     <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
-      <div><div className="text-sm font-bold uppercase tracking-wider text-emerald-700">Local-first · No database · No paid APIs</div>
+      <div><div className="text-sm font-bold uppercase tracking-wider text-emerald-700">Local-first · No database · Browser OCR + Gemini API</div>
         <h1 className="mt-1 text-3xl font-bold tracking-tight">WhatsApp to Excel</h1>
         <p className="mt-2 text-slate-600">Extract contacts, review uncertain records and export a clean spreadsheet.</p></div>
-      <div className="rounded-xl border bg-white px-4 py-3 text-sm">
-        <div className="font-semibold">PaddleOCR service</div>
-        <div className="mt-1 flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${paddleStatus==="online"?"bg-emerald-500":paddleStatus==="offline"?"bg-amber-500":"bg-slate-300"}`} />{paddleStatus==="online"?"Connected":paddleStatus==="offline"?"Unavailable — Tesseract fallback":"Not checked"}</div>
-        <button onClick={checkPaddle} className="mt-2 text-xs font-semibold text-emerald-700 underline">Check local service</button>
-      </div>
     </header>
 
     <section className="rounded-2xl border bg-white p-5 shadow-sm">
       <h2 className="text-lg font-bold">1. Upload screenshots or PDFs</h2>
-      <p className="mt-1 text-sm text-slate-500">Select multiple WhatsApp screenshots or PDF files. Files are processed in your browser and, if enabled, sent to Gemini or your local PaddleOCR service.</p>
+      <p className="mt-1 text-sm text-slate-500">Select multiple WhatsApp screenshots or PDF files. Files are extracted with Gemini 3.5 Flash-Lite (when configured) or locally in your browser.</p>
       <div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();setFiles(old=>[...old,...Array.from(e.dataTransfer.files).filter(isSupportedFile)]);}}
         className="mt-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center">
         <input ref={inputRef} type="file" accept="image/*,.pdf,application/pdf" multiple className="hidden" onChange={e=>setFiles(old=>[...old,...Array.from(e.target.files||[]).filter(isSupportedFile)])}/>
