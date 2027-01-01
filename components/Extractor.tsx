@@ -18,12 +18,16 @@ const LANGUAGES = [
   { value: "eng+hin+mar", label: "English + Hindi + Marathi" },
 ];
 
+const PAGE_SIZES = [10, 25, 50, 75, 100];
+
 const isPdfFile = (f: File) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf");
 const isSupportedFile = (f: File) => f.type.startsWith("image/") || isPdfFile(f);
 
 export default function Extractor() {
   const [files, setFiles] = useState<File[]>([]);
   const [rows, setRows] = useState<Contact[]>([]);
+  const [pageSize, setPageSize] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
   const [language, setLanguage] = useState("eng");
   const [extractMode, setExtractMode] = useState<ExtractMode>("auto");
   const [busy, setBusy] = useState(false);
@@ -69,7 +73,7 @@ export default function Extractor() {
       }
       setGeminiKey("");
       setGeminiSource("encrypted");
-      setProgress("Gemini API key encrypted (AES-256-GCM) and stored only in an HttpOnly server cookie.");
+      setProgress("AI API key encrypted (AES-256-GCM) and stored only in an HttpOnly server cookie.");
       return true;
     } finally {
       setSavingKey(false);
@@ -320,7 +324,7 @@ export default function Extractor() {
           continue;
         }
         const file = item.file!;
-        setProgress(`Processing ${i + 1}/${queue.length}: ${file.name}${geminiReady ? " (Gemini 3.5 Flash-Lite)" : ""}`);
+        setProgress(`Processing ${i + 1}/${queue.length}: ${file.name}${geminiReady ? " (AI Vision)" : ""}`);
 
         if (geminiReady) {
           const gem = await geminiExtract(file);
@@ -331,7 +335,7 @@ export default function Extractor() {
             continue;
           }
           fallbackNotes++;
-          setProgress(`Gemini unavailable (${gem.error || "no rows"}), falling back to local OCR for ${file.name}...`);
+          setProgress(`AI Vision unavailable (${gem.error || "no rows"}), falling back to local OCR for ${file.name}...`);
         }
 
         const activeWorker = await ensureWorker();
@@ -380,6 +384,7 @@ export default function Extractor() {
       }
       const { contacts: deduped, removed } = dedupeContacts(all);
       setRows(deduped);
+      setCurrentPage(1);
       const dedupNote = removed > 0 ? ` (${removed} cross-screenshot duplicate/cropped row(s) auto-removed.)` : "";
       const suffix = fallbackNotes > 0 ? ` (${fallbackNotes} file(s) fell back to local OCR.)` : "";
       setProgress(`Finished: ${deduped.length} contact record(s). Please verify flagged rows against the source screenshots.${dedupNote}${suffix}`);
@@ -399,8 +404,21 @@ export default function Extractor() {
   }
   function deleteRow(id: string) { setRows(old => old.filter(r => r.id !== id)); }
   function addRow() {
-    setRows(old => [...old, { id: crypto.randomUUID(), name: "STUDENT", phone: "", sourceFile: "Manual entry", confidence: 100, needsReview: true, notes: ["Manually added — verify"] }]);
+    setRows(old => {
+      const next = [...old, { id: crypto.randomUUID(), name: "STUDENT", phone: "", sourceFile: "Manual entry", confidence: 100, needsReview: true, notes: ["Manually added — verify"] }];
+      setCurrentPage(Math.max(1, Math.ceil(next.length / pageSize)));
+      return next;
+    });
   }
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const visibleRows = rows.slice(startIdx, startIdx + pageSize);
+  const pageButtons = useMemo(() => {
+    if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+    const pages = new Set<number>([1, totalPages, safePage, safePage - 1, safePage + 1]);
+    return [...pages].filter(p => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+  }, [totalPages, safePage]);
   function removeDuplicates() {
     const { contacts: next, removed } = dedupeContacts(rows);
     setRows(next);
@@ -480,123 +498,275 @@ export default function Extractor() {
     doc.save("WhatsApp_Contacts.pdf");
   }
 
-  return <main className="mx-auto max-w-6xl px-4 py-8">
-    <header className="mb-7 flex flex-wrap items-center justify-between gap-4">
-      <div><div className="text-sm font-bold uppercase tracking-wider text-emerald-700">Local-first · No database · Browser OCR + Gemini API</div>
-        <h1 className="mt-1 text-3xl font-bold tracking-tight">WhatsApp to Excel</h1>
-        <p className="mt-2 text-slate-600">Extract contacts, review uncertain records and export a clean spreadsheet.</p></div>
+  return <main className="mx-auto max-w-7xl px-4 py-4">
+    <header className="clay-card mb-4 flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="clay-pill bg-emerald-50 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+          Local-first · Browser OCR
+        </span>
+        <div>
+          <h1 className="text-xl font-extrabold tracking-tight text-slate-900 sm:text-2xl">Smart Contact Extractor</h1>
+          <p className="text-xs text-slate-500">Screenshots, bills, cards & PDFs → Excel, PDF, or CSV</p>
+        </div>
+      </div>
+      <div className="clay-pill flex items-center gap-2 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700">
+        <span className={`h-2 w-2 rounded-full ${geminiReady ? "bg-emerald-500" : "bg-amber-400"}`} />
+        {geminiReady ? "AI Vision Active" : "Offline Browser OCR"}
+      </div>
     </header>
 
-    <section className="rounded-2xl border bg-white p-5 shadow-sm">
-      <h2 className="text-lg font-bold">1. Upload screenshots, bills or PDFs</h2>
-      <p className="mt-1 text-sm text-slate-500">Select WhatsApp screenshots, bills, invoices, visiting cards, or PDFs. Contacts and phone numbers are traced using Gemini 3.5 Flash-Lite (when configured) or locally in your browser.</p>
-      <div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();setFiles(old=>[...old,...Array.from(e.dataTransfer.files).filter(isSupportedFile)]);}}
-        className="mt-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center">
-        <input ref={inputRef} type="file" accept="image/*,.pdf,application/pdf" multiple className="hidden" onChange={e=>setFiles(old=>[...old,...Array.from(e.target.files||[]).filter(isSupportedFile)])}/>
-        <div className="text-3xl">🖼️</div><p className="mt-2 font-semibold">Drop screenshots, bills or PDFs here</p><p className="text-sm text-slate-500">or choose image or PDF files from your computer</p>
-        <button onClick={()=>inputRef.current?.click()} className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Choose files / PDFs</button>
-      </div>
-      {files.length>0 && <div className="mt-4 flex flex-wrap items-center gap-2">{files.map((f,i)=><span key={`${f.name}-${i}`} className="rounded-lg bg-slate-100 px-3 py-2 text-xs"><button className="font-semibold underline" onClick={()=>{const url=URL.createObjectURL(f);const isPdf=isPdfFile(f);setPreview(old=>{if(old)URL.revokeObjectURL(old.url);return { url, isPdf };});}}>{f.name}</button> <button className="ml-2 text-rose-600" onClick={()=>setFiles(old=>old.filter((_,j)=>j!==i))}>×</button></span>)}</div>}
-      {preview && <div className="mt-4 rounded-xl border bg-slate-50 p-3"><div className="mb-2 flex items-center justify-between text-sm font-semibold">{preview.isPdf ? "PDF preview" : "Screenshot preview"} <button className="text-slate-500" onClick={()=>{URL.revokeObjectURL(preview.url);setPreview(null);}}>Close</button></div>{preview.isPdf ? <iframe src={preview.url} title="Selected PDF preview" className="h-[440px] w-full rounded-lg border bg-white"/> : <img src={preview.url} alt="Selected WhatsApp screenshot preview" className="max-h-[440px] max-w-full rounded-lg object-contain"/>}</div>}
-      <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="flex items-center gap-2 text-sm font-semibold">
-            <input
-              type="checkbox"
-              checked={useGemini}
-              onChange={e => setUseGemini(e.target.checked)}
-              className="h-4 w-4 accent-emerald-700"
-            />
-            High-accuracy Gemini 3.5 Flash-Lite mode
-          </label>
-          <span className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${geminiReady ? "bg-emerald-100 text-emerald-800" : "bg-slate-200 text-slate-700"}`}>
-            {geminiReady ? (geminiSource === "encrypted" ? "Ready (AES-256 encrypted)" : geminiSource === "env" ? "Ready (.env server-only)" : "Unsaved key") : "Local OCR fallback"}
-          </span>
-        </div>
-        {useGemini && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <input
-              type="password"
-              value={geminiKey}
-              onChange={e => setGeminiKey(e.target.value)}
-              autoComplete="off"
-              placeholder={
-                geminiSource === "encrypted"
-                  ? "Encrypted key active in HttpOnly cookie (hidden from browser/DevTools)"
-                  : geminiSource === "env"
-                    ? "Using server .env key (hidden from browser/DevTools)"
-                    : "Paste Gemini API key to encrypt & store server-side"
-              }
-              className="min-w-[280px] flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-              aria-label="Gemini API key"
-            />
-            {geminiKey.trim() && (
-              <button
-                type="button"
-                disabled={savingKey}
-                onClick={() => saveEncryptedKey(geminiKey)}
-                className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
-              >
-                {savingKey ? "Encrypting..." : "Encrypt & save"}
-              </button>
-            )}
-            {(geminiKey || geminiSource === "encrypted") && (
-              <button
-                type="button"
-                onClick={clearEncryptedKey}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
-              >
-                Clear key
-              </button>
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+      <div className="space-y-4 lg:col-span-4">
+        <section className="clay-card p-4">
+          <div className="flex items-center gap-2.5">
+            <span className="clay-pill flex h-7 w-7 shrink-0 items-center justify-center bg-emerald-100 text-xs font-extrabold text-emerald-800">1</span>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Upload & Extract</h2>
+              <p className="text-xs text-slate-500">Images, bills, visiting cards, or PDFs</p>
+            </div>
+          </div>
+
+          <div
+            onDragOver={e => e.preventDefault()}
+            onDrop={e => { e.preventDefault(); setFiles(old => [...old, ...Array.from(e.dataTransfer.files).filter(isSupportedFile)]); }}
+            className="clay-well mt-3 border-2 border-dashed border-slate-300 px-4 py-4 text-center transition hover:border-emerald-500"
+          >
+            <input ref={inputRef} type="file" accept="image/*,.pdf,application/pdf" multiple className="hidden" onChange={e => setFiles(old => [...old, ...Array.from(e.target.files || []).filter(isSupportedFile)])} />
+            <p className="text-sm font-bold text-slate-800">Drop files or PDFs here</p>
+            <button onClick={() => inputRef.current?.click()} className="clay-btn clay-btn-dark mt-2.5 px-4 py-1.5 text-xs font-semibold">
+              Choose files / PDFs
+            </button>
+          </div>
+
+          {files.length > 0 && (
+            <div className="mt-2.5 flex max-h-20 flex-wrap items-center gap-1.5 overflow-y-auto">
+              {files.map((f, i) => (
+                <span key={`${f.name}-${i}`} className="clay-pill flex items-center gap-1.5 bg-white px-2.5 py-1 text-[11px]">
+                  <button
+                    className="max-w-[160px] truncate font-semibold text-slate-700 underline decoration-emerald-400 underline-offset-2"
+                    onClick={() => { const url = URL.createObjectURL(f); const isPdf = isPdfFile(f); setPreview(old => { if (old) URL.revokeObjectURL(old.url); return { url, isPdf }; }); }}
+                  >
+                    {f.name}
+                  </button>
+                  <button className="font-bold text-rose-500 hover:text-rose-700" onClick={() => setFiles(old => old.filter((_, j) => j !== i))}>×</button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {preview && (
+            <div className="clay-well mt-2.5 p-2.5">
+              <div className="mb-1.5 flex items-center justify-between text-xs font-semibold text-slate-700">
+                <span>{preview.isPdf ? "PDF preview" : "Preview"}</span>
+                <button className="clay-btn clay-btn-soft px-2 py-0.5 text-[11px] font-semibold" onClick={() => { URL.revokeObjectURL(preview.url); setPreview(null); }}>Close</button>
+              </div>
+              {preview.isPdf
+                ? <iframe src={preview.url} title="Selected PDF preview" className="h-[180px] w-full rounded-xl border bg-white" />
+                : <img src={preview.url} alt="Selected file preview" className="mx-auto max-h-[180px] max-w-full rounded-xl object-contain" />}
+            </div>
+          )}
+
+          <div className="clay-well mt-3 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={useGemini}
+                  onChange={e => setUseGemini(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-emerald-700"
+                />
+                High-accuracy AI Vision mode
+              </label>
+              <span className={`clay-pill px-2.5 py-0.5 text-[11px] font-bold ${geminiReady ? "bg-emerald-100 text-emerald-800" : "bg-slate-200/80 text-slate-700"}`}>
+                {geminiReady ? (geminiSource === "encrypted" ? "Encrypted" : geminiSource === "env" ? "Ready" : "Unsaved") : "Offline OCR"}
+              </span>
+            </div>
+            {useGemini && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <input
+                  type="password"
+                  value={geminiKey}
+                  onChange={e => setGeminiKey(e.target.value)}
+                  autoComplete="off"
+                  placeholder={
+                    geminiSource === "encrypted"
+                      ? "Encrypted key active (hidden)"
+                      : geminiSource === "env"
+                        ? "Server key active (hidden)"
+                        : "Paste AI API key to encrypt"
+                  }
+                  className="clay-input min-w-0 flex-1 px-2.5 py-1.5 text-xs"
+                  aria-label="AI API key"
+                />
+                {geminiKey.trim() && (
+                  <button
+                    type="button"
+                    disabled={savingKey}
+                    onClick={() => saveEncryptedKey(geminiKey)}
+                    className="clay-btn clay-btn-primary px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                  >
+                    {savingKey ? "Saving..." : "Save"}
+                  </button>
+                )}
+                {(geminiKey || geminiSource === "encrypted") && (
+                  <button
+                    type="button"
+                    onClick={clearEncryptedKey}
+                    className="clay-btn clay-btn-soft px-2.5 py-1.5 text-[11px] font-semibold"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             )}
           </div>
-        )}
+
+          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+            <label className="text-xs font-semibold text-slate-700">Source type
+              <select value={extractMode} onChange={e => setExtractMode(e.target.value as ExtractMode)} className="clay-input mt-1 block w-full px-2.5 py-1.5 text-xs font-normal">
+                {EXTRACT_MODES.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </label>
+            <label className="text-xs font-semibold text-slate-700">OCR languages
+              <select value={language} onChange={e => setLanguage(e.target.value)} className="clay-input mt-1 block w-full px-2.5 py-1.5 text-xs font-normal">
+                {LANGUAGES.map(l => <option key={l.value} value={l.value}>{l.label}</option>)}
+              </select>
+            </label>
+          </div>
+
+          <button disabled={!files.length || busy} onClick={runExtraction} className="clay-btn clay-btn-primary mt-3 w-full py-2 text-sm font-bold disabled:opacity-50">
+            {busy ? `Extracting… ${percent}%` : "Extract contacts"}
+          </button>
+
+          {busy && (
+            <div className="clay-well mt-2.5 h-2.5 overflow-hidden p-0.5">
+              <div className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-all" style={{ width: `${percent}%` }} />
+            </div>
+          )}
+          {progress && <p className="mt-2 text-xs font-medium text-slate-600" role="status">{progress}</p>}
+        </section>
+
+        <section className="clay-card p-4">
+          <div className="flex items-center gap-2.5">
+            <span className="clay-pill flex h-7 w-7 shrink-0 items-center justify-center bg-amber-100 text-xs font-extrabold text-amber-800">3</span>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Export contacts</h2>
+              <p className="text-xs text-slate-500">Empty names export as STUDENT</p>
+            </div>
+          </div>
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <button disabled={!rows.length} onClick={exportXlsx} className="clay-btn clay-btn-primary px-2 py-2 text-xs font-bold disabled:opacity-50">Excel (.xlsx)</button>
+            <button disabled={!rows.length} onClick={exportPdf} className="clay-btn clay-btn-mint px-2 py-2 text-xs font-bold disabled:opacity-50">PDF (.pdf)</button>
+            <button disabled={!rows.length} onClick={exportCsv} className="clay-btn clay-btn-soft px-2 py-2 text-xs font-bold disabled:opacity-50">CSV</button>
+          </div>
+        </section>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-end gap-3">
-        <label className="text-sm font-medium">Source type
-          <select value={extractMode} onChange={e=>setExtractMode(e.target.value as ExtractMode)} className="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
-            {EXTRACT_MODES.map(m=><option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </label>
-        <label className="text-sm font-medium">OCR languages (local fallback)
-          <select value={language} onChange={e=>setLanguage(e.target.value)} className="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
-            {LANGUAGES.map(l=><option key={l.value} value={l.value}>{l.label}</option>)}
-          </select>
-        </label>
-        <button disabled={!files.length||busy} onClick={runExtraction} className="rounded-lg bg-emerald-700 px-5 py-2.5 font-semibold text-white disabled:opacity-50">{busy?"Extracting…":"Extract contacts"}</button>
-      </div>
-      {busy && <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-emerald-600 transition-all" style={{width:`${percent}%`}}/></div>}
-      {progress && <p className="mt-3 text-sm text-slate-600" role="status">{progress}</p>}
-    </section>
+      <section className="clay-card p-4 lg:col-span-8">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="clay-pill flex h-7 w-7 shrink-0 items-center justify-center bg-indigo-100 text-xs font-extrabold text-indigo-800">2</span>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Review extracted contacts</h2>
+              <div className="mt-1 flex flex-wrap gap-2 text-xs">
+                <span className="clay-pill bg-slate-50 px-2.5 py-0.5">Rows: <b>{rows.length}</b></span>
+                <span className="clay-pill bg-amber-50 px-2.5 py-0.5">Review flags: <b className="text-amber-700">{flagged}</b></span>
+                <span className="clay-pill bg-rose-50 px-2.5 py-0.5">Duplicates: <b className="text-rose-700">{duplicateNumbers.size}</b></span>
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button onClick={addRow} className="clay-btn clay-btn-soft px-3 py-1.5 text-xs font-semibold">+ Add row</button>
+            <button disabled={duplicateNumbers.size === 0} onClick={removeDuplicates} className="clay-btn clay-btn-amber px-3 py-1.5 text-xs font-semibold disabled:opacity-40">
+              Remove duplicates{duplicateNumbers.size > 0 ? ` (${duplicateNumbers.size})` : ""}
+            </button>
+            <button onClick={() => setRows([])} className="clay-btn clay-btn-rose px-3 py-1.5 text-xs font-semibold">Clear</button>
+          </div>
+        </div>
 
-    <section className="mt-5 rounded-2xl border bg-white p-5 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">2. Review extracted contacts</h2><p className="text-sm text-slate-500">Edit every value. Records marked for review need extra attention.</p></div>
-        <div className="flex flex-wrap gap-2"><button onClick={addRow} className="rounded-lg border px-3 py-2 text-sm font-semibold">+ Add row</button><button disabled={duplicateNumbers.size===0} onClick={removeDuplicates} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-800 disabled:opacity-40">Remove duplicates{duplicateNumbers.size>0?` (${duplicateNumbers.size})`:""}</button><button onClick={()=>setRows([])} className="rounded-lg border px-3 py-2 text-sm font-semibold text-rose-700">Clear</button></div></div>
-      <div className="my-4 flex flex-wrap gap-4 text-sm"><span>Rows: <b>{rows.length}</b></span><span>Review flags: <b className="text-amber-700">{flagged}</b></span><span>Duplicate numbers: <b className="text-rose-700">{duplicateNumbers.size}</b></span></div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[760px] border-collapse text-left text-sm">
-          <thead><tr className="border-y bg-slate-50 text-xs uppercase text-slate-500"><th className="p-3">Full Name</th><th className="p-3">Mobile Number</th><th className="p-3">OCR signal</th><th className="p-3">Source / review notes</th><th className="p-3">Action</th></tr></thead>
-          <tbody>{rows.length===0?<tr><td colSpan={5} className="p-8 text-center text-slate-400">No contacts yet. Upload screenshots to begin or add a row manually.</td></tr>:rows.map(r=>{
-            const dup=duplicateNumbers.has(contactPhoneKey(r.phone));
-            return <tr key={r.id} className={`border-b align-top ${r.needsReview||dup?"bg-amber-50/60":""}`}>
-              <td className="p-2"><input value={r.name} onChange={e=>updateRow(r.id,"name",e.target.value)} className="w-full rounded-md border border-slate-300 bg-white px-2 py-2" aria-label="Full Name"/></td>
-              <td className="p-2"><input value={r.phone} onChange={e=>updateRow(r.id,"phone",e.target.value)} className="w-full rounded-md border border-slate-300 bg-white px-2 py-2 font-mono" aria-label="Mobile Number"/>{dup&&<span className="text-xs font-semibold text-rose-700">Duplicate number</span>}</td>
-              <td className="p-3"><span className={`rounded-full px-2 py-1 text-xs font-semibold ${r.confidence>=85?"bg-emerald-100 text-emerald-800":r.confidence>=65?"bg-amber-100 text-amber-800":"bg-rose-100 text-rose-800"}`}>{r.confidence}% OCR confidence</span></td>
-              <td className="max-w-[240px] p-3 text-xs text-slate-600"><div>{r.sourceFile}</div><div className="mt-1">{r.notes.join(" · ")}</div><div className="mt-1 italic text-slate-400">{r.sourceText}</div></td>
-              <td className="p-3"><button onClick={()=>deleteRow(r.id)} className="font-semibold text-rose-700">Delete</button></td>
-            </tr>
-          })}</tbody>
-        </table>
-      </div>
-      <p className="mt-3 text-xs leading-5 text-slate-500">Important: the OCR confidence shown is the engine's confidence signal, not a verified probability. Matching two engines does not guarantee correctness. Check names, digits and pairings against the original image before exporting.</p>
-    </section>
+        <div className="clay-well mt-3 max-h-[465px] overflow-auto p-1.5">
+          <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+            <thead className="sticky top-0 z-10 bg-[#f7f9fc] shadow-[0_1px_0_#e2e8f0]">
+              <tr className="text-[11px] uppercase tracking-wide text-slate-500">
+                <th className="w-10 px-2.5 py-2">#</th>
+                <th className="px-2 py-2">Full Name</th>
+                <th className="px-2 py-2">Mobile Number</th>
+                <th className="px-2 py-2">Signal</th>
+                <th className="px-2 py-2">Source / notes</th>
+                <th className="px-2 py-2">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.length === 0 ? (
+                <tr><td colSpan={6} className="p-8 text-center text-sm text-slate-400">No contacts yet. Upload files on the left or click + Add row.</td></tr>
+              ) : visibleRows.map((r, i) => {
+                const dup = duplicateNumbers.has(contactPhoneKey(r.phone));
+                return (
+                  <tr key={r.id} className={`border-b border-slate-200/60 align-middle transition ${r.needsReview || dup ? "bg-amber-50/75" : "bg-white/75"}`}>
+                    <td className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-400">{startIdx + i + 1}</td>
+                    <td className="p-1.5"><input value={r.name} onChange={e => updateRow(r.id, "name", e.target.value)} className="clay-input w-full px-2.5 py-1.5 text-xs" aria-label="Full Name" /></td>
+                    <td className="p-1.5"><input value={r.phone} onChange={e => updateRow(r.id, "phone", e.target.value)} className="clay-input w-full px-2.5 py-1.5 font-mono text-xs" aria-label="Mobile Number" />{dup && <span className="mt-0.5 inline-block text-[10px] font-semibold text-rose-700">Duplicate</span>}</td>
+                    <td className="p-1.5 whitespace-nowrap"><span className={`clay-pill inline-block px-2.5 py-0.5 text-[11px] font-semibold ${r.confidence >= 85 ? "bg-emerald-100 text-emerald-800" : r.confidence >= 65 ? "bg-amber-100 text-amber-800" : "bg-rose-100 text-rose-800"}`}>{r.confidence}%</span></td>
+                    <td className="max-w-[200px] p-1.5 text-[11px] text-slate-600"><div className="truncate font-medium text-slate-700" title={r.sourceFile}>{r.sourceFile}</div><div className="truncate" title={r.notes.join(" · ")}>{r.notes.join(" · ")}</div></td>
+                    <td className="p-1.5"><button onClick={() => deleteRow(r.id)} className="clay-btn clay-btn-rose px-2.5 py-1 text-[11px] font-semibold">Delete</button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
 
-    <section className="mt-5 rounded-2xl border bg-white p-5 shadow-sm">
-      <h2 className="text-lg font-bold">3. Export verified contacts</h2>
-      <p className="mt-1 text-sm text-slate-500">Empty names are exported as STUDENT. Phone numbers are stored as text in Excel.</p>
-      <div className="mt-4 flex flex-wrap gap-3"><button disabled={!rows.length} onClick={exportXlsx} className="rounded-lg bg-emerald-700 px-5 py-3 font-semibold text-white disabled:opacity-50">Download Excel (.xlsx)</button><button disabled={!rows.length} onClick={exportPdf} className="rounded-lg border border-emerald-700 bg-emerald-50 px-5 py-3 font-semibold text-emerald-800 disabled:opacity-50">Download PDF (.pdf)</button><button disabled={!rows.length} onClick={exportCsv} className="rounded-lg border border-slate-300 px-5 py-3 font-semibold disabled:opacity-50">Download UTF-8 CSV</button></div>
-    </section>
-    <footer className="py-6 text-xs leading-5 text-slate-500">Local processing · No database · No paid OCR API. Initial dependency and OCR model downloads require internet. See README for setup, privacy details and OCR limitations.</footer>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex items-center gap-1.5 font-semibold text-slate-600">
+              Rows per page
+              <select
+                value={pageSize}
+                onChange={e => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
+                className="clay-input px-2 py-1 text-xs font-semibold text-slate-800"
+                aria-label="Rows per page"
+              >
+                {PAGE_SIZES.map(size => <option key={size} value={size}>{size}</option>)}
+              </select>
+            </label>
+            <span className="text-slate-500">
+              {rows.length === 0 ? "0 of 0" : `${startIdx + 1}–${Math.min(startIdx + pageSize, rows.length)} of ${rows.length}`}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+              className="clay-btn clay-btn-soft px-2.5 py-1 text-xs font-semibold disabled:opacity-40"
+            >
+              Prev
+            </button>
+            {pageButtons.map((p, idx) => (
+              <span key={p} className="flex items-center gap-1">
+                {idx > 0 && p - pageButtons[idx - 1] > 1 && <span className="px-0.5 text-slate-400">…</span>}
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage(p)}
+                  className={`clay-btn px-2.5 py-1 text-xs font-semibold ${p === safePage ? "clay-btn-primary" : "clay-btn-soft"}`}
+                >
+                  {p}
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+              className="clay-btn clay-btn-soft px-2.5 py-1 text-xs font-semibold disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+        <p className="mt-2 text-[11px] text-slate-500">Verify flagged rows against the source file before exporting.</p>
+      </section>
+    </div>
   </main>;
 }
