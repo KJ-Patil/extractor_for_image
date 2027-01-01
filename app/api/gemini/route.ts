@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  type ExtractMode,
   plausiblePhone,
   repairAndFormatPhone,
   sanitizeContactName,
@@ -79,9 +80,7 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite"
 const GEMINI_ENDPOINT =
   `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
-const EXTRACTION_PROMPT = [
-  "Extract every contact or group member visible in this WhatsApp screenshot.",
-  "Rules:",
+const WHATSAPP_RULES = [
   "1. Pair each phone number with its saved contact name or push name (often shown after '~').",
   "2. Remove '~', emojis, decorative symbols (like '«', '™', '¢', trailing '@'), and badges ('Admin', 'Group admin', 'You'). Do NOT append About/status/bio words (like 'Education', 'Available', 'Busy', 'Hey there!') to the name.",
   "3. NEVER read circular profile avatar initials (like 'PX', 'LH', 'ED', 'LJ') or UI elements (like '< Search...') as a contact name. If no real name is shown for a phone number, set name to 'STUDENT'.",
@@ -89,6 +88,31 @@ const EXTRACTION_PROMPT = [
   "5. Skip rows without a phone number, skip partially cropped/cut-off numbers at the top or bottom edge, and ignore phone numbers written inside About/status/bio subtitles.",
   "6. Set confidence 0-100 based on legibility.",
 ].join("\n");
+
+const DOCUMENT_RULES = [
+  "1. Trace every phone/mobile/landline/WhatsApp contact number visible anywhere in this document (bill, invoice, receipt, visiting card, form, flyer, letterhead, handwritten note, or table).",
+  "2. Pair each number with its associated person, customer, patient, student, vendor, shop, or company name (for example near 'Name:', 'Customer:', 'Bill To:', 'From:', 'Contact:', header store name, or signature). If no name is associated with a number, set name to 'STUDENT'.",
+  "3. Remove labels like 'Ph:', 'Mob:', 'Tel:', 'Contact:', emojis, and decorative symbols from the name.",
+  "4. STRICTLY IGNORE non-phone numbers such as invoice/bill/receipt numbers, GSTIN/TIN/PAN/CIN, HSN/SAC, order IDs, transaction/UTR IDs, dates, prices/totals/tax amounts, quantities, PIN/ZIP codes, bank account numbers, and barcodes.",
+  "5. Preserve exact phone digits including leading '+' or country code (e.g. '+91 XXXXX XXXXX' for 10-digit Indian mobile numbers starting with 6-9).",
+  "6. Set confidence 0-100 based on legibility.",
+].join("\n");
+
+function buildExtractionPrompt(mode: ExtractMode): string {
+  if (mode === "whatsapp") {
+    return `Extract every contact or group member visible in this WhatsApp screenshot.\nRules:\n${WHATSAPP_RULES}`;
+  }
+  if (mode === "document") {
+    return `Trace and extract every phone contact visible in this document, bill, invoice, card, or image.\nRules:\n${DOCUMENT_RULES}`;
+  }
+  return [
+    "First identify whether this image is a WhatsApp screen or a general document (bill, invoice, receipt, visiting card, form, flyer, note, or table).",
+    "If it is a WhatsApp screen, follow these strict WhatsApp rules:",
+    WHATSAPP_RULES,
+    "Otherwise (if it is a bill, invoice, receipt, card, form, or any other document), follow these document rules:",
+    DOCUMENT_RULES,
+  ].join("\n");
+}
 
 async function parseRetryDelayMs(res: Response): Promise<number> {
   const retryAfterSec = Number(res.headers.get("retry-after") || 0);
@@ -181,6 +205,8 @@ export async function POST(req: NextRequest) {
 
     const form = await req.formData();
     const file = form.get("file");
+    const rawMode = String(form.get("mode") || "auto");
+    const mode: ExtractMode = rawMode === "whatsapp" || rawMode === "document" ? rawMode : "auto";
     if (!(file instanceof File)) {
       return NextResponse.json({ error: "Missing image file" }, { status: 400 });
     }
@@ -191,13 +217,14 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Image too large (15 MB limit)" }, { status: 413 });
     }
 
+    const prompt = buildExtractionPrompt(mode);
     const base64 = Buffer.from(await file.arrayBuffer()).toString("base64");
     const buildBody = (useHighMediaRes: boolean) =>
       JSON.stringify({
         contents: [
           {
             parts: [
-              { text: EXTRACTION_PROMPT },
+              { text: prompt },
               { inline_data: { mime_type: file.type, data: base64 } },
             ],
           },
@@ -274,7 +301,7 @@ export async function POST(req: NextRequest) {
       seen.add(key);
 
       const { name: cleanedName, hadTilde } = sanitizeContactName(String(item?.name || ""));
-      const name = validName(cleanedName, hadTilde) ? cleanedName : "STUDENT";
+      const name = validName(cleanedName, hadTilde, mode !== "whatsapp") ? cleanedName : "STUDENT";
       const confidence = Math.max(
         0,
         Math.min(100, Math.round(Number(item?.confidence ?? 95)))

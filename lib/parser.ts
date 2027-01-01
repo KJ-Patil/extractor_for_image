@@ -1,7 +1,10 @@
 import type { Contact, OcrLine } from "./types";
 
+export type ExtractMode = "auto" | "whatsapp" | "document";
+
 const PHONE_RE = /(?:\+\s?\d{1,3}[\s().-]*)?(?:\d[\s().-]*){8,14}\d/g;
 const NOISE_RE = /^(?:admin|group admin|you|available|busy|at work|sleeping|urgent calls only|hey there!? i am using whatsapp\.?|yesterday|today|online|typing\.{0,3}|participants?|members?|education|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,3}%|[45]g|lte|wi-?fi)$/i;
+const DOC_NON_PHONE_LABEL_RE = /\b(?:invoice|bill\s*(?:no|num|#)|receipt|order\s*(?:no|id|#)|gstin?|tin|pan\b|hsn|sac|ifsc|a\/c|acct|account\s*(?:no|num)|card\s*(?:no|num)|txn|utr|ref(?:erence)?\s*(?:no|id)|pin\s*code|zip|qty|mrp|total|sub\s*total|tax|cgst|sgst|igst|amount|date|time|reg\.?\s*no)\b/i;
 const digits = (s: string) => s.replace(/\D/g, "");
 const tail10 = (d: string) => (d.length >= 10 ? d.slice(-10) : "");
 
@@ -100,6 +103,7 @@ export function sanitizeContactName(text: string): { name: string; hadTilde: boo
   let s = text
     .replace(PHONE_RE, " ")
     .replace(/\b(?:group\s+admin|admin)\b/gi, " ")
+    .replace(/\b(?:ph(?:one)?|mob(?:ile)?|tel(?:ephone)?|contact|whatsapp|call|customer|client|bill\s*to|billed\s*to|sold\s*by|vendor|name)\s*[:.-]?\s*/gi, " ")
     .trim();
 
   // Strip avatar OCR junk before WhatsApp push-name tilde (e.g. "TA) ~ Ciza", "« ~bhagi", "40 ~ swati").
@@ -125,14 +129,14 @@ export function sanitizeContactName(text: string): { name: string; hadTilde: boo
   return { name: s, hadTilde };
 }
 
-export function validName(text: string, hadTilde = false): boolean {
-  if (!text || NOISE_RE.test(text)) return false;
+export function validName(text: string, hadTilde = false, allowShortName = false): boolean {
+  if (!text || NOISE_RE.test(text) || DOC_NON_PHONE_LABEL_RE.test(text)) return false;
   if (/\bsearch\.{0,3}$/i.test(text)) return false;
   if (/[<>€£¢]/.test(text) || !hasBalancedParens(text)) return false;
   const letters = [...text].filter(c => /\p{L}/u.test(c)).length;
   if (letters < 2) return false;
   // Two- or three-letter non-tilde tokens without underscores are almost always avatar initials (PX, LH, (iy), Sip).
-  if (!hadTilde && letters < 4 && !text.includes("_")) return false;
+  if (!allowShortName && !hadTilde && letters < 4 && !text.includes("_")) return false;
   return true;
 }
 
@@ -142,7 +146,7 @@ function id() {
     : `${Date.now()}-${Math.random()}`;
 }
 
-function findNearbyName(lines: OcrLine[], idx: number): { name: string; confidence: number } | null {
+function findNearbyName(lines: OcrLine[], idx: number, allowShortName = false): { name: string; confidence: number } | null {
   const target = lines[idx];
   const tb = target.bbox;
   if (!tb) {
@@ -150,7 +154,7 @@ function findNearbyName(lines: OcrLine[], idx: number): { name: string; confiden
       const cand = lines[idx + offset];
       if (!cand || linePhones(cand.text).length) continue;
       const { name, hadTilde } = sanitizeContactName(cand.text);
-      if (validName(name, hadTilde)) return { name, confidence: cand.confidence };
+      if (validName(name, hadTilde, allowShortName)) return { name, confidence: cand.confidence };
     }
     return null;
   }
@@ -164,13 +168,13 @@ function findNearbyName(lines: OcrLine[], idx: number): { name: string; confiden
     const cand = lines[j];
     if (!cand.bbox || linePhones(cand.text).length) continue;
     const { name, hadTilde } = sanitizeContactName(cand.text);
-    if (!validName(name, hadTilde)) continue;
+    if (!validName(name, hadTilde, allowShortName)) continue;
 
     const cb = cand.bbox;
     const cMidY = (cb.y0 + cb.y1) / 2;
     const dy = cMidY - tMidY;
     const sameRow = Math.abs(dy) <= lineH * 0.85;
-    const above = dy < 0 && tb.y0 - cb.y1 <= lineH * 2.2;
+    const above = dy < 0 && tb.y0 - cb.y1 <= lineH * (allowShortName ? 4.5 : 2.2);
     const below = dy > 0 && cb.y0 - tb.y1 <= lineH * 1.1 && cb.x0 <= tb.x1;
     if (!sameRow && !above && !below) continue;
 
@@ -203,18 +207,22 @@ function findNearbyName(lines: OcrLine[], idx: number): { name: string; confiden
  * Parses OCR lines into contact records using spatial bounding-box pairing
  * and phone artifact cleanup, keeping uncertain records flagged for review.
  */
-export function parseContacts(lines: OcrLine[], fileName: string): Contact[] {
+export function parseContacts(lines: OcrLine[], fileName: string, mode: ExtractMode = "whatsapp"): Contact[] {
   const output: Contact[] = [];
   const used = new Set<string>();
+  const allowShortName = mode === "document";
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    if (mode !== "whatsapp" && DOC_NON_PHONE_LABEL_RE.test(line.text) && !/\b(?:ph|mob|tel|phone|contact|whatsapp)\b/i.test(line.text)) {
+      continue;
+    }
     const phones = linePhones(line.text);
     if (!phones.length) continue;
     const inline = sanitizeContactName(line.text);
     let name = inline.name;
     let confidence = line.confidence;
-    if (!validName(name, inline.hadTilde)) {
-      const nearby = findNearbyName(lines, i);
+    if (!validName(name, inline.hadTilde, allowShortName)) {
+      const nearby = findNearbyName(lines, i, allowShortName);
       if (nearby) {
         name = nearby.name;
         confidence = Math.min(confidence, nearby.confidence);

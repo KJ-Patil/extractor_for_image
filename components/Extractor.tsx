@@ -3,7 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createWorker, PSM } from "tesseract.js";
 import type { Contact, OcrLine } from "@/lib/types";
-import { parseContacts, mergeEngineResults, contactPhoneKey, dedupeContacts } from "@/lib/parser";
+import { type ExtractMode, parseContacts, mergeEngineResults, contactPhoneKey, dedupeContacts } from "@/lib/parser";
+
+const EXTRACT_MODES: { value: ExtractMode; label: string }[] = [
+  { value: "auto", label: "Auto (WhatsApp + Bills / Any Document)" },
+  { value: "whatsapp", label: "WhatsApp screenshots only" },
+  { value: "document", label: "Bills, invoices, cards & documents" },
+];
 
 const LANGUAGES = [
   { value: "eng", label: "English" },
@@ -19,6 +25,7 @@ export default function Extractor() {
   const [files, setFiles] = useState<File[]>([]);
   const [rows, setRows] = useState<Contact[]>([]);
   const [language, setLanguage] = useState("eng");
+  const [extractMode, setExtractMode] = useState<ExtractMode>("auto");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
   const [percent, setPercent] = useState(0);
@@ -175,6 +182,7 @@ export default function Extractor() {
       const prepared = await prepareForGemini(file);
       const form = new FormData();
       form.append("file", prepared);
+      form.append("mode", extractMode);
       const response = await fetch("/api/gemini", {
         method: "POST",
         body: form,
@@ -229,7 +237,7 @@ export default function Extractor() {
               bbox: { x0: Math.round(minX), y0: Math.round(y), x1: Math.round(maxX), y1: Math.round(y + h) },
             };
           });
-        const digitalContacts = parseContacts(ocrLines, label).map(c => ({
+        const digitalContacts = parseContacts(ocrLines, label, extractMode).map(c => ({
           ...c,
           notes: ["Extracted from native PDF text", ...c.notes.filter(n => n !== "Low OCR confidence")],
         }));
@@ -339,7 +347,7 @@ export default function Extractor() {
             y1: Math.round(line.bbox.y1 / scale),
           }
         }));
-        const tRows = parseContacts(tLines, file.name);
+        const tRows = parseContacts(tLines, file.name, extractMode);
         let result = tRows;
         if (tRows.length === 0 || tRows.some(r => r.confidence < 70 || r.name === "STUDENT")) {
           // Retry with SPARSE_TEXT when layout is fragmented.
@@ -362,7 +370,7 @@ export default function Extractor() {
               y1: Math.round(line.bbox.y1 / scale),
             }
           }));
-          const sparseRows = parseContacts(sparseLines, file.name);
+          const sparseRows = parseContacts(sparseLines, file.name, extractMode);
           if (sparseRows.length) {
             result = tRows.length ? mergeEngineResults(tRows, sparseRows) : sparseRows;
           }
@@ -480,13 +488,13 @@ export default function Extractor() {
     </header>
 
     <section className="rounded-2xl border bg-white p-5 shadow-sm">
-      <h2 className="text-lg font-bold">1. Upload screenshots or PDFs</h2>
-      <p className="mt-1 text-sm text-slate-500">Select multiple WhatsApp screenshots or PDF files. Files are extracted with Gemini 3.5 Flash-Lite (when configured) or locally in your browser.</p>
+      <h2 className="text-lg font-bold">1. Upload screenshots, bills or PDFs</h2>
+      <p className="mt-1 text-sm text-slate-500">Select WhatsApp screenshots, bills, invoices, visiting cards, or PDFs. Contacts and phone numbers are traced using Gemini 3.5 Flash-Lite (when configured) or locally in your browser.</p>
       <div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();setFiles(old=>[...old,...Array.from(e.dataTransfer.files).filter(isSupportedFile)]);}}
         className="mt-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-8 text-center">
         <input ref={inputRef} type="file" accept="image/*,.pdf,application/pdf" multiple className="hidden" onChange={e=>setFiles(old=>[...old,...Array.from(e.target.files||[]).filter(isSupportedFile)])}/>
-        <div className="text-3xl">🖼️</div><p className="mt-2 font-semibold">Drop screenshots or PDFs here</p><p className="text-sm text-slate-500">or choose image or PDF files from your computer</p>
-        <button onClick={()=>inputRef.current?.click()} className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Choose screenshots / PDFs</button>
+        <div className="text-3xl">🖼️</div><p className="mt-2 font-semibold">Drop screenshots, bills or PDFs here</p><p className="text-sm text-slate-500">or choose image or PDF files from your computer</p>
+        <button onClick={()=>inputRef.current?.click()} className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Choose files / PDFs</button>
       </div>
       {files.length>0 && <div className="mt-4 flex flex-wrap items-center gap-2">{files.map((f,i)=><span key={`${f.name}-${i}`} className="rounded-lg bg-slate-100 px-3 py-2 text-xs"><button className="font-semibold underline" onClick={()=>{const url=URL.createObjectURL(f);const isPdf=isPdfFile(f);setPreview(old=>{if(old)URL.revokeObjectURL(old.url);return { url, isPdf };});}}>{f.name}</button> <button className="ml-2 text-rose-600" onClick={()=>setFiles(old=>old.filter((_,j)=>j!==i))}>×</button></span>)}</div>}
       {preview && <div className="mt-4 rounded-xl border bg-slate-50 p-3"><div className="mb-2 flex items-center justify-between text-sm font-semibold">{preview.isPdf ? "PDF preview" : "Screenshot preview"} <button className="text-slate-500" onClick={()=>{URL.revokeObjectURL(preview.url);setPreview(null);}}>Close</button></div>{preview.isPdf ? <iframe src={preview.url} title="Selected PDF preview" className="h-[440px] w-full rounded-lg border bg-white"/> : <img src={preview.url} alt="Selected WhatsApp screenshot preview" className="max-h-[440px] max-w-full rounded-lg object-contain"/>}</div>}
@@ -546,6 +554,11 @@ export default function Extractor() {
       </div>
 
       <div className="mt-4 flex flex-wrap items-end gap-3">
+        <label className="text-sm font-medium">Source type
+          <select value={extractMode} onChange={e=>setExtractMode(e.target.value as ExtractMode)} className="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
+            {EXTRACT_MODES.map(m=><option key={m.value} value={m.value}>{m.label}</option>)}
+          </select>
+        </label>
         <label className="text-sm font-medium">OCR languages (local fallback)
           <select value={language} onChange={e=>setLanguage(e.target.value)} className="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
             {LANGUAGES.map(l=><option key={l.value} value={l.value}>{l.label}</option>)}
