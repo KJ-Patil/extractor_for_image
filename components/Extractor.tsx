@@ -127,17 +127,41 @@ export default function Extractor() {
     }
   }
 
+  async function prepareForGemini(file: File): Promise<File> {
+    const bmp = await createImageBitmap(file);
+    try {
+      const minDim = Math.min(bmp.width, bmp.height);
+      const maxDim = Math.max(bmp.width, bmp.height);
+      if (minDim >= 1000) return file;
+      const scale = Math.max(1, Math.min(2, 3200 / Math.max(1, maxDim)));
+      if (scale <= 1.05) return file;
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bmp.width * scale);
+      canvas.height = Math.round(bmp.height * scale);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return file;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
+      return blob ? new File([blob], file.name, { type: "image/png" }) : file;
+    } finally {
+      bmp.close();
+    }
+  }
+
   async function geminiExtract(file: File): Promise<{ contacts: Contact[]; error?: string }> {
     try {
+      const prepared = await prepareForGemini(file);
       const form = new FormData();
-      form.append("file", file);
+      form.append("file", prepared);
       const headers: Record<string, string> = {};
       if (geminiKey.trim()) headers["x-gemini-api-key"] = geminiKey.trim();
       const response = await fetch("/api/gemini", {
         method: "POST",
         headers,
         body: form,
-        signal: AbortSignal.timeout(50000),
+        signal: AbortSignal.timeout(100000),
       });
       const data = await response.json();
       if (!response.ok) return { contacts: [], error: data?.error || "Gemini API error" };
@@ -147,18 +171,61 @@ export default function Extractor() {
     }
   }
 
-  async function pdfToPageFiles(pdfFile: File): Promise<File[]> {
+  type QueueItem = { file?: File; directContacts?: Contact[]; label: string };
+
+  async function pdfToQueueItems(pdfFile: File): Promise<QueueItem[]> {
     const pdfjsLib = await import("pdfjs-dist");
     pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
     const data = new Uint8Array(await pdfFile.arrayBuffer());
     const pdf = await pdfjsLib.getDocument({ data }).promise;
-    const pages: File[] = [];
+    const items: QueueItem[] = [];
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-      setProgress(`Rendering PDF ${pdfFile.name}: page ${pageNum}/${pdf.numPages}...`);
+      const label = `${pdfFile.name} (p.${pageNum}/${pdf.numPages})`;
+      setProgress(`Reading PDF ${pdfFile.name}: page ${pageNum}/${pdf.numPages}...`);
       const page = await pdf.getPage(pageNum);
       const baseViewport = page.getViewport({ scale: 1 });
+
+      // Prefer exact native PDF text layer when available (100% lossless on digital PDFs).
+      try {
+        const textContent = await page.getTextContent();
+        const rowBuckets = new Map<number, { x: number; str: string; w: number; h: number }[]>();
+        for (const rawItem of textContent.items) {
+          if (!("str" in rawItem) || !rawItem.str.trim()) continue;
+          const x = rawItem.transform[4];
+          const yTop = baseViewport.height - rawItem.transform[5];
+          const bucket = Math.round(yTop / 4) * 4;
+          const list = rowBuckets.get(bucket) || [];
+          list.push({ x, str: rawItem.str, w: rawItem.width || 0, h: rawItem.height || 12 });
+          rowBuckets.set(bucket, list);
+        }
+        const ocrLines: OcrLine[] = [...rowBuckets.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([y, parts]) => {
+            parts.sort((a, b) => a.x - b.x);
+            const text = parts.map(p => p.str).join(" ").replace(/\s+/g, " ").trim();
+            const minX = Math.min(...parts.map(p => p.x));
+            const maxX = Math.max(...parts.map(p => p.x + p.w));
+            const h = Math.max(...parts.map(p => p.h));
+            return {
+              text,
+              confidence: 100,
+              bbox: { x0: Math.round(minX), y0: Math.round(y), x1: Math.round(maxX), y1: Math.round(y + h) },
+            };
+          });
+        const digitalContacts = parseContacts(ocrLines, label).map(c => ({
+          ...c,
+          notes: ["Extracted from native PDF text", ...c.notes.filter(n => n !== "Low OCR confidence")],
+        }));
+        if (digitalContacts.length > 0) {
+          items.push({ directContacts: digitalContacts, label });
+          continue;
+        }
+      } catch {
+        // Fall through to high-res image rendering if text extraction fails.
+      }
+
       const maxDim = Math.max(baseViewport.width, baseViewport.height);
-      const scale = Math.max(1, Math.min(2.2, 3200 / Math.max(1, maxDim)));
+      const scale = Math.max(1.5, Math.min(2.5, 3200 / Math.max(1, maxDim)));
       const viewport = page.getViewport({ scale });
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(viewport.width);
@@ -170,10 +237,10 @@ export default function Extractor() {
       await page.render({ canvasContext: ctx, canvas, viewport }).promise;
       const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
       if (blob) {
-        pages.push(new File([blob], `${pdfFile.name} (p.${pageNum}/${pdf.numPages})`, { type: "image/png" }));
+        items.push({ file: new File([blob], label, { type: "image/png" }), label });
       }
     }
-    return pages;
+    return items;
   }
 
   async function runExtraction() {
@@ -183,13 +250,13 @@ export default function Extractor() {
     const workerBox: { current: Awaited<ReturnType<typeof createWorker>> | null } = { current: null };
     let fallbackNotes = 0;
     try {
-      const queue: File[] = [];
+      const queue: QueueItem[] = [];
       for (const f of files) {
         if (isPdfFile(f)) {
-          const rendered = await pdfToPageFiles(f);
+          const rendered = await pdfToQueueItems(f);
           queue.push(...rendered);
         } else {
-          queue.push(f);
+          queue.push({ file: f, label: f.name });
         }
       }
       if (!queue.length) {
@@ -213,12 +280,18 @@ export default function Extractor() {
         return workerBox.current;
       };
 
-      if (!geminiReady) {
+      if (!geminiReady && queue.some(q => q.file)) {
         await ensureWorker();
       }
 
       for (let i = 0; i < queue.length; i++) {
-        const file = queue[i];
+        const item = queue[i];
+        if (item.directContacts) {
+          all.push(...item.directContacts);
+          setPercent(Math.round(((i + 1) / queue.length) * 100));
+          continue;
+        }
+        const file = item.file!;
         setProgress(`Processing ${i + 1}/${queue.length}: ${file.name}${geminiReady ? " (Gemini 3.5 Flash-Lite)" : ""}`);
 
         if (geminiReady) {
